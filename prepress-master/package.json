@@ -1,0 +1,20 @@
+{
+  "name": "prepress-master",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "本地印刷母版库：分片上传、版本管理、固定版本下载、损坏修复与显式回收",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "verify": "npm run build && node test/verify.js",
+    "test": "npm run build && node test/verify.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

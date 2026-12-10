@@ -23,8 +23,12 @@ import {
 import {
   ChunkMeta,
   CorruptBodyError,
+  DeleteReceipt,
   PersistedState,
+  PublishReceipt,
   RepairMeta,
+  ReplicaState,
+  ReplicationReceipt,
   Sidecar,
   UploadMeta,
   VersionMeta,
@@ -73,12 +77,15 @@ export class Store {
   private readonly blobsDir: string;
   private readonly stagingDir: string;
   private readonly tmpDir: string;
+  private readonly revpoolDir: string;
   private readonly sidecars = new Map<string, Sidecar>();
   private readonly handles = new Map<string, ReadHandleInternal>();
   // 修复分片内存缓冲（同进程完成修复时免再读盘）；落盘副本在 staging 供重启恢复。
   private readonly repairBuffers = new Map<string, Map<number, Buffer>>();
   private saveChain: Promise<void> = Promise.resolve();
   private readonly locks = new Map<string, Promise<unknown>>();
+  /** 副本模式：禁用主库侧写入语义（上传/删除/GC/修复写入），数据只能由回执驱动。 */
+  private replicaMode = false;
 
   /** 按键串行化（如同一分片的并发写入），避免同临时文件竞争与重复确认。 */
   private withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -93,6 +100,36 @@ export class Store {
     this.blobsDir = join(root, 'blobs');
     this.stagingDir = join(root, 'staging');
     this.tmpDir = join(root, 'tmp');
+    this.revpoolDir = join(root, 'revpool');
+  }
+
+  /** 路径与外部模块（副本同步器）共享。 */
+  get rootPath(): string {
+    return this.root;
+  }
+
+  get blobsRoot(): string {
+    return this.blobsDir;
+  }
+
+  blobPath(blobId: string): string {
+    return join(this.blobsDir, blobId);
+  }
+
+  sidecarPath(blobId: string): string {
+    return join(this.blobsDir, `${blobId}.json`);
+  }
+
+  revpoolPath(sha256: string): string {
+    return join(this.revpoolDir, sha256);
+  }
+
+  setReplicaMode(): void {
+    this.replicaMode = true;
+  }
+
+  isReplicaMode(): boolean {
+    return this.replicaMode;
   }
 
   // ---------- 启动与持久化 ----------
@@ -101,6 +138,7 @@ export class Store {
     await mkdir(this.blobsDir, { recursive: true });
     await mkdir(this.stagingDir, { recursive: true });
     await mkdir(this.tmpDir, { recursive: true });
+    await mkdir(this.revpoolDir, { recursive: true });
     try {
       const raw = await readFile(this.statePath, 'utf8');
       this.state = JSON.parse(raw) as PersistedState;
@@ -108,8 +146,26 @@ export class Store {
       this.state.uploads ??= {};
       this.state.repairs ??= {};
       this.state.seq ??= this.state.versions.reduce((m, v) => Math.max(m, v.id), 0);
+      if (!this.state.replication) this.state.replication = { log: [] };
+      this.state.replication.log ??= [];
+      if (!this.state.replica) {
+        this.state.replica = {
+          bootstrapped: false,
+          baseVersionId: 0,
+          appliedSeq: 0,
+          baselineBytesFetched: 0,
+          bytesFetched: 0,
+        };
+      }
     } catch {
-      this.state = { seq: 0, versions: [], uploads: {}, repairs: {} };
+      this.state = {
+        seq: 0,
+        versions: [],
+        uploads: {},
+        repairs: {},
+        replication: { log: [] },
+        replica: { bootstrapped: false, baseVersionId: 0, appliedSeq: 0, baselineBytesFetched: 0, bytesFetched: 0 },
+      };
       await this.persistState();
     }
     // 启动清理：tmp 内的半成品（装配/重命名前的临时文件）。不预读任何正文。
@@ -144,6 +200,7 @@ export class Store {
   // ---------- 分片上传 ----------
 
   async createUpload(input: { name: string; totalSize: number; chunkSize: number }): Promise<UploadMeta> {
+    this.assertPrimary();
     const { name, totalSize, chunkSize } = input;
     if (!Number.isInteger(totalSize) || totalSize <= 0) throw new HttpError(400, 'totalSize 必须为正整数');
     if (!Number.isInteger(chunkSize) || chunkSize <= 0) throw new HttpError(400, 'chunkSize 必须为正整数');
@@ -190,6 +247,7 @@ export class Store {
     index: number,
     body: Buffer,
   ): Promise<ChunkMeta & { confirmed: boolean; reused: boolean }> {
+    this.assertPrimary();
     const up = this.getUpload(uploadId);
     if (up.completedVersionId !== undefined) throw new HttpError(409, '该上传已完成发布', 'UPLOAD_COMPLETED');
     if (!Number.isInteger(index) || index < 0 || index >= up.totalChunks) {
@@ -228,10 +286,12 @@ export class Store {
 
   /** 全部分片齐后一次性装配发布为最新版；重复完成返回原结果。 */
   async completeUpload(uploadId: string): Promise<{ version: VersionMeta; reused: boolean }> {
-    return this.withLock(`complete:${uploadId}`, () => this.completeUploadLocked(uploadId));
+    // 全局发布锁：保证版本 id 与灾备回执 seq 的分配顺序确定且连续。
+    return this.withLock('publish', () => this.completeUploadLocked(uploadId));
   }
 
   private async completeUploadLocked(uploadId: string): Promise<{ version: VersionMeta; reused: boolean }> {
+    this.assertPrimary();
     const up = this.getUpload(uploadId);
     if (up.completedVersionId !== undefined) {
       const v = this.state.versions.find((x) => x.id === up.completedVersionId);
@@ -279,6 +339,42 @@ export class Store {
     };
     const sidecar: Sidecar = { blobId, size: version.size, chunkSize: version.chunkSize, sha256: overall, chunks };
     await atomicWriteJson(join(this.blobsDir, `${blobId}.json`), sidecar);
+
+    // 灾备增量池：内容寻址，只存“相对基线发生变化”的分片。
+    // 基线（首个发布版本）本身以完整 blob 经 /replication/baseline 提供，且永不回收，
+    // 因此基线不入池 —— 保证覆盖全部恢复点的增量材料体积只随改动量增长（本场景 ≤1 MiB）。
+    const liveVersions = this.state.versions;
+    const isFirstPublish = liveVersions.length === 0;
+    let baseSidecar: Sidecar | null = null;
+    if (!isFirstPublish) {
+      const baseVersion = liveVersions[0];
+      baseSidecar = await this.loadSidecar(baseVersion.blobId);
+      if (baseSidecar.chunkSize !== version.chunkSize) {
+        throw new HttpError(409, '新版本分片大小与基线不一致，无法生成增量回执', 'CHUNK_SIZE_MISMATCH');
+      }
+      for (let i = 0; i < chunks.length; i++) {
+        const meta = chunks[i];
+        const unchanged = baseSidecar.chunks[i] && baseSidecar.chunks[i].sha256 === meta.sha256;
+        if (!unchanged) {
+          await this.populateRevpool(blobPath, i, version.chunkSize, version.size, meta.sha256);
+        }
+      }
+    }
+
+    // 灾备回执：只追加，seq 连续；与版本同一次原子状态落盘对外可见。
+    const receipt: PublishReceipt = {
+      seq: this.state.replication!.log.length + 1,
+      type: 'PUBLISH',
+      at: new Date().toISOString(),
+      baseVersionId: isFirstPublish ? version.id : liveVersions[0].id,
+      version: JSON.parse(JSON.stringify(version)) as VersionMeta,
+      chunkSize: version.chunkSize,
+      totalSize: version.size,
+      overallSha256: overall,
+      chunks: chunks.map((c) => ({ sha256: c.sha256, size: c.size })),
+    };
+    this.state.replication!.log.push(receipt);
+
     this.state.versions.push(version);
     up.completedVersionId = version.id;
     await this.persistState();
@@ -300,6 +396,193 @@ export class Store {
     } finally {
       await r.close();
     }
+  }
+
+  // ---------- 灾备：主库增量池与回执日志 ----------
+
+  /**
+   * 把 blob 中指定分片按内容寻址写入 revpool/<sha256>。
+   * 已存在（同 sha256）直接跳过：多版本共用同一改动分片时只存一份，重放也不重复写。
+   */
+  private async populateRevpool(
+    blobPath: string,
+    chunkIndex: number,
+    chunkSize: number,
+    totalSize: number,
+    expectedSha256: string,
+  ): Promise<void> {
+    const finalPath = this.revpoolPath(expectedSha256);
+    try {
+      await access(finalPath);
+      return;
+    } catch {
+      // 不存在才写入
+    }
+    const cStart = chunkIndex * chunkSize;
+    const cEnd = Math.min(totalSize, cStart + chunkSize);
+    const reader = await openBodyRead(blobPath);
+    const buf = Buffer.allocUnsafe(cEnd - cStart);
+    try {
+      const got = await reader.readAt(buf, 0, buf.length, cStart);
+      if (got !== buf.length) throw new HttpError(500, '增量池提取短读');
+    } finally {
+      await reader.close();
+    }
+    if (sha256Hex(buf) !== expectedSha256) throw new HttpError(500, '增量池提取摘要不符');
+    const tmpPath = join(this.tmpDir, `rev-${expectedSha256}-${process.pid}-${Math.random().toString(36).slice(2)}.tmp`);
+    const w = await openBodyWrite(tmpPath, 'w');
+    try {
+      await w.write(buf);
+      await w.sync();
+    } finally {
+      await w.close();
+    }
+    await rename(tmpPath, finalPath);
+    await fsyncDir(this.revpoolDir);
+  }
+
+  /** 回执日志位点（副本据此判断是否已追平）。 */
+  replicationHead(): { lastSeq: number; count: number } {
+    const log = this.state.replication?.log ?? [];
+    return { lastSeq: log.length, count: log.length };
+  }
+
+  /** 读取单笔回执；seq 越界返回 404。 */
+  getReceipt(seq: number): ReplicationReceipt {
+    const log = this.state.replication?.log ?? [];
+    if (!Number.isInteger(seq) || seq <= 0 || seq > log.length) {
+      throw new HttpError(404, `回执 ${seq} 不存在`, 'RECEIPT_NOT_FOUND', { lastSeq: log.length });
+    }
+    return log[seq - 1];
+  }
+
+  /** 读取增量池分片原始字节；缺失返回 404。 */
+  async readRevpoolEntry(sha256: string): Promise<Buffer> {
+    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new HttpError(400, '非法的增量分片摘要');
+    const path = this.revpoolPath(sha256);
+    try {
+      await access(path);
+    } catch {
+      throw new HttpError(404, `增量分片 ${sha256} 不存在`, 'REVPOOL_ENTRY_NOT_FOUND');
+    }
+    const r = await openBodyRead(path);
+    try {
+      const { size } = await r.size();
+      const buf = Buffer.allocUnsafe(size);
+      const got = await r.readAt(buf, 0, size, 0);
+      if (got !== size) throw new HttpError(500, '增量分片短读');
+      if (sha256Hex(buf) !== sha256) throw new HttpError(500, '增量分片落盘摘要不符');
+      return buf;
+    } finally {
+      await r.close();
+    }
+  }
+
+  /** 基线（首个发布版本）正文；基线 blob 永不参与回收，因此始终可读。 */
+  async readBaselineBlob(): Promise<{ version: VersionMeta; path: string }> {
+    const first = this.state.versions[0];
+    if (!first) throw new HttpError(404, '尚无发布版本，基线不可用', 'BASELINE_NOT_READY');
+    const path = this.blobPath(first.blobId);
+    try {
+      await access(path);
+    } catch {
+      throw new HttpError(409, '基线正文不可读', 'BASELINE_NOT_READY');
+    }
+    return { version: first, path };
+  }
+
+  /** 灾备附件清点：增量池全部条目与字节数（用于 1 MiB 材料约束验收）。 */
+  async revpoolInventory(): Promise<{ entries: { sha256: string; size: number }[]; totalBytes: number; count: number }> {
+    const entries: { sha256: string; size: number }[] = [];
+    let totalBytes = 0;
+    for (const name of await safeReaddir(this.revpoolDir)) {
+      if (!/^[0-9a-f]{64}$/.test(name)) continue;
+      const s = await stat(join(this.revpoolDir, name)).catch(() => null);
+      if (!s) continue;
+      entries.push({ sha256: name, size: s.size });
+      totalBytes += s.size;
+    }
+    entries.sort((a, b) => a.sha256.localeCompare(b.sha256));
+    return { entries, totalBytes, count: entries.length };
+  }
+
+  // ---------- 灾备：副本侧状态与装配（回执驱动，幂等） ----------
+
+  getReplicaState(): ReplicaState {
+    return this.state.replica!;
+  }
+
+  hasVersion(versionId: number): boolean {
+    return this.state.versions.some((v) => v.id === versionId);
+  }
+
+  getVersionOrThrow(versionId: number): VersionMeta {
+    const v = this.state.versions.find((x) => x.id === versionId);
+    if (!v) throw new HttpError(500, `副本缺少版本 ${versionId}`);
+    return v;
+  }
+
+  /** 供副本同步器加载 sidecar（只读）。 */
+  async loadSidecarExternal(blobId: string): Promise<Sidecar> {
+    return this.loadSidecar(blobId);
+  }
+
+  /**
+   * 登记基线版本并确保副本处于已引导状态（原地更新 replica 对象，不替换引用）。
+   * 首次引导：appliedSeq=1（回执 1 即基线 PUBLISH）；
+   * 重启恢复：保留已持久化的 appliedSeq/计量，绝不回退追赶进度。
+   */
+  async commitReplicaBootstrap(version: VersionMeta, baselineBytesFetched: number): Promise<ReplicaState> {
+    if (!this.state.versions.some((v) => v.id === version.id)) {
+      this.state.versions.push(version);
+      if (version.id > this.state.seq) this.state.seq = version.id;
+    }
+    const rs = this.state.replica!;
+    if (!rs.bootstrapped) {
+      rs.bootstrapped = true;
+      rs.baseVersionId = version.id;
+      rs.appliedSeq = 1; // 回执 1 即基线 PUBLISH，已通过整版下载应用
+      rs.baselineBytesFetched = baselineBytesFetched;
+      rs.bootstrappedAt = new Date().toISOString();
+    } else if (rs.baseVersionId === 0) {
+      rs.baseVersionId = version.id;
+    }
+    await this.persistState();
+    return rs;
+  }
+
+  /** 登记一笔 PUBLISH 回执装配出的新版本，并推进 appliedSeq（同一原子状态写）。 */
+  async commitReplicaVersion(version: VersionMeta, appliedSeq: number, bytesFetched: number): Promise<ReplicaState> {
+    if (!this.state.versions.some((v) => v.id === version.id)) {
+      // 保持发布顺序：按 id 插入（回执按序应用，正常即追加）。
+      let pos = this.state.versions.length;
+      for (let i = 0; i < this.state.versions.length; i++) {
+        if (this.state.versions[i].id > version.id) { pos = i; break; }
+      }
+      this.state.versions.splice(pos, 0, version);
+      if (version.id > this.state.seq) this.state.seq = version.id;
+    }
+    this.state.replica!.appliedSeq = appliedSeq;
+    this.state.replica!.bytesFetched = bytesFetched;
+    await this.persistState();
+    return this.state.replica!;
+  }
+
+  /** 应用 DELETE 回执：仅置删除标记，正文保留；重复回执幂等。 */
+  async markReplicaDeleted(versionId: number, appliedSeq: number, bytesFetched: number): Promise<ReplicaState> {
+    const v = this.state.versions.find((x) => x.id === versionId);
+    if (v) v.deleted = true;
+    this.state.replica!.appliedSeq = appliedSeq;
+    this.state.replica!.bytesFetched = bytesFetched;
+    await this.persistState();
+    return this.state.replica!;
+  }
+
+  /** 已应用回执的纯游标推进（重投跳过路径）。 */
+  async advanceReplicaSeq(appliedSeq: number): Promise<ReplicaState> {
+    this.state.replica!.appliedSeq = appliedSeq;
+    await this.persistState();
+    return this.state.replica!;
   }
 
   // ---------- 版本与固定版本下载 ----------
@@ -445,21 +728,42 @@ export class Store {
 
   // ---------- 删除与回收 ----------
 
+  /** 副本模式下拒绝一切主库侧写操作；副本数据只能由回执驱动。 */
+  private assertPrimary(): void {
+    if (this.replicaMode) {
+      throw new HttpError(405, '灾备副本为只读：数据变更只能通过主库回执同步', 'REPLICA_READ_ONLY');
+    }
+  }
+
   async deleteVersion(versionId: number): Promise<VersionMeta> {
+    this.assertPrimary();
     const v = this.visibleVersion(versionId);
     v.deleted = true;
+    // 灾备回执：删除事件逐笔记录，副本重连后据此置删除标记（正文在副本侧保留）。
+    const receipt: DeleteReceipt = {
+      seq: this.state.replication!.log.length + 1,
+      type: 'DELETE',
+      at: new Date().toISOString(),
+      versionId: v.id,
+    };
+    this.state.replication!.log.push(receipt);
     await this.persistState();
     return v;
   }
 
   /** 显式回收：释放已删除且没有任何进行中读取的正文 blob。 */
   async gc(): Promise<{ reclaimedBlobs: string[]; reclaimedBytes: number }> {
+    this.assertPrimary();
     const pinned = new Set<string>();
     for (const h of this.handles.values()) pinned.add(h.blobId);
+    // 基线（首个发布版本）blob 是增量体系的共享底座，即使被删除也永不回收；
+    // revpool/ 是独立目录，本方法从不触碰。
+    const baselineBlobId = this.state.versions[0]?.blobId;
     const reclaimedBlobs: string[] = [];
     let reclaimedBytes = 0;
     for (const v of this.state.versions) {
       if (!v.deleted || v.reclaimed || pinned.has(v.blobId)) continue;
+      if (v.blobId === baselineBlobId) continue;
       const blobPath = join(this.blobsDir, v.blobId);
       const sidePath = join(this.blobsDir, `${v.blobId}.json`);
       try {
@@ -480,6 +784,7 @@ export class Store {
   // ---------- 损坏修复（分片续传） ----------
 
   async startRepair(versionId: number): Promise<RepairMeta> {
+    this.assertPrimary();
     const v = this.visibleVersion(versionId);
     if (!v.corruptChunks.length) {
       throw new HttpError(409, `版本 ${versionId} 没有待修复的损坏分片`, 'NO_CORRUPTION');
@@ -516,6 +821,7 @@ export class Store {
   }
 
   private async putRepairChunkLocked(repairId: string, chunkIndex: number, body: Buffer) {
+    this.assertPrimary();
     const repair = this.getRepair(repairId);
     if (repair.completed) return { reused: true, confirmed: true, completed: true, repair };
     const v = this.state.versions.find((x) => x.id === repair.versionId);
@@ -564,6 +870,7 @@ export class Store {
   }
 
   private async completeRepairLocked(repairId: string): Promise<{ version: VersionMeta; reused: boolean }> {
+    this.assertPrimary();
     const repair = this.getRepair(repairId);
     const v = this.state.versions.find((x) => x.id === repair.versionId);
     if (!v) throw new HttpError(404, '版本不存在');
@@ -615,6 +922,7 @@ export class Store {
 
   /** 夹具接口：在 blob 上制造单字节损坏，并登记到版本元数据。 */
   async injectCorruption(versionId: number, byteOffset: number): Promise<void> {
+    this.assertPrimary();
     const v = this.visibleVersion(versionId);
     if (byteOffset < 0 || byteOffset >= v.size) throw new HttpError(400, '偏移越界');
     const blobPath = join(this.blobsDir, v.blobId);

@@ -2,6 +2,8 @@ import { createServer, IncomingMessage, ServerResponse } from 'node:http';
 import { Store, HttpError } from './store.js';
 import { CorruptBodyError } from './types.js';
 import * as metrics from './metrics.js';
+import { openBodyRead } from './util.js';
+import { startReplicaLoop } from './replica.js';
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -34,6 +36,32 @@ function parseJson(buf: Buffer): any {
   } catch {
     throw new HttpError(400, '请求体不是合法 JSON');
   }
+}
+
+/** 以流式方式把正文文件写出（64 MiB 基线不整包驻留内存），背压时等待 drain。 */
+async function streamFile(res: ServerResponse, path: string, size: number, headers: Record<string, string>): Promise<void> {
+  const reader = await openBodyRead(path);
+  res.writeHead(200, {
+    'content-type': 'application/octet-stream',
+    'content-length': String(size),
+    ...headers,
+  });
+  try {
+    const buf = Buffer.allocUnsafe(4 * 1024 * 1024);
+    let pos = 0;
+    while (pos < size) {
+      const n = await reader.readAt(buf, 0, Math.min(buf.length, size - pos), pos);
+      if (n === 0) throw new Error('正文流式读取短读');
+      const piece = buf.subarray(0, n);
+      if (!res.write(piece)) {
+        await new Promise<void>((resolve) => res.once('drain', resolve));
+      }
+      pos += n;
+    }
+  } finally {
+    await reader.close();
+  }
+  res.end();
 }
 
 interface Route {
@@ -179,6 +207,43 @@ export function buildApp(store: Store) {
     sendJson(res, r.reused ? 200 : 201, r.version);
   });
 
+  // 离线灾备（主库侧接口；副本也可用只读的 head/receipts 观察自身状态）
+  add('GET', '/replication/head', async (_req, res) => {
+    const head = store.replicationHead();
+    sendJson(res, 200, head);
+  });
+  add('GET', '/replication/receipts/:seq', async (_req, res, p) => {
+    sendJson(res, 200, store.getReceipt(Number(p.seq)));
+  });
+  add('GET', '/replication/revpool/:sha', async (_req, res, p) => {
+    const buf = await store.readRevpoolEntry(p.sha);
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': String(buf.length),
+      'x-sha256': p.sha,
+    });
+    res.end(buf);
+  });
+  add('GET', '/replication/baseline/blob', async (_req, res) => {
+    const { version, path } = await store.readBaselineBlob();
+    await streamFile(res, path, version.size, {
+      'x-version-id': String(version.id),
+      'x-blob-id': version.blobId,
+      'x-sha256': version.sha256,
+    });
+  });
+  add('GET', '/replication/revpool', async (_req, res) => {
+    sendJson(res, 200, await store.revpoolInventory());
+  });
+  add('GET', '/replica/status', async (_req, res) => {
+    const rs = store.getReplicaState();
+    sendJson(res, 200, {
+      replicaMode: store.isReplicaMode(),
+      ...rs,
+      head: store.replicationHead(),
+    });
+  });
+
   // 夹具接口：制造单字节损坏（默认关闭，ENABLE_TEST_ROUTES=1 时开放）
   if (process.env.ENABLE_TEST_ROUTES === '1') {
     add('POST', '/test/versions/:id/corrupt', async (_req, res, p, raw) => {
@@ -230,12 +295,25 @@ export function buildApp(store: Store) {
 async function main(): Promise<void> {
   const root = process.env.STORE_DIR ?? './data';
   const port = Number(process.env.PORT ?? 8080);
+  const peer = process.env.REPLICA_PEER;
   const store = new Store(root);
   await store.init();
+  if (peer) {
+    // 灾备副本模式：只读服务 + 后台按回执持续追赶主库，断线自动重试。
+    store.setReplicaMode();
+  }
   const server = buildApp(store);
   await new Promise<void>((resolve) => server.listen(port, resolve));
   // eslint-disable-next-line no-console
-  console.log(JSON.stringify({ event: 'listening', port, storeDir: root, pid: process.pid }));
+  console.log(JSON.stringify({
+    event: 'listening',
+    port,
+    storeDir: root,
+    pid: process.pid,
+    mode: peer ? 'replica' : 'primary',
+    peer: peer ?? null,
+  }));
+  if (peer) startReplicaLoop(store, peer);
   const shutdown = () => {
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(1), 3000).unref();
